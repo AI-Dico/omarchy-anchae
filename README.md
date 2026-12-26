@@ -1,27 +1,77 @@
 # Anchae for Omarchy
 
-Anchae (안채) is a WebMCP agent browser. This Omarchy shell plugin adds a small
-house icon and a mouse-operated panel to install, open, update, remove, or make
-Anchae the default browser. The icon shows a dot when a signed update is available.
-Version 0.1.0 targets Omarchy 4.0.6 / the `quattro` shell plugin API on Linux x64.
+**A free browser your own AI agent can work in, installed from the Omarchy bar.**
 
-Install the plugin with:
+![Anchae on Omarchy with a Wikipedia article open](browser.jpg)
+
+[Anchae](https://get.dcode-labs.com/?lang=en) (안채) is an agent browser. Connect Claude Code or Codex over MCP, or
+use a local model such as Ollama, and let it read and fill in pages in the tabs
+where you are already signed in. On first launch you choose how much it may do. The
+preselected level can sign in for you and asks before every payment.
+
+This plugin adds a small house icon to the bar. Click it to install, open, update
+or remove Anchae, or to make it your default browser. No terminal commands needed
+after this one:
+
+## Install
 
 ```bash
 omarchy plugin add https://github.com/AI-Dico/omarchy-anchae --enable
 ```
 
-Remove the browser from the panel first if you no longer want it, then remove
-the plugin:
+1. Click the house icon in the bar.
+2. Click **Install Anchae** and enter your password. The download is about 180 MB.
+3. Click **Open**.
+
+![Installing Anchae from the panel and opening it for the first time](preview.gif)
+
+The download and build are sped up here. The real install took about four minutes.
+
+Requires Omarchy 4.0.6 or newer on x86_64.
+
+## Update
+
+The browser and this plugin update separately.
+
+| | How you know | How to update |
+| --- | --- | --- |
+| **Anchae browser** | A dot on the icon and one notification per new version | Click **Update** in the panel |
+| **This plugin** | `omarchy plugin update` lists the changes | Run the two commands below |
+
+```bash
+omarchy plugin update io.github.ai-dico.anchae
+omarchy restart shell
+```
+
+Restart the shell after updating the plugin. Until then Omarchy can keep showing the
+previous panel.
+
+## Remove
+
+Click **Remove** in the panel to uninstall the browser. Your profiles are kept. Then
+remove the plugin:
 
 ```bash
 omarchy plugin remove io.github.ai-dico.anchae
 ```
 
-Click its bar icon to open the panel. Package operations open Omarchy's floating
-password terminal, which closes automatically on success. Only failures wait for
-a key to close. Opening the browser,
-checking updates, and changing the default browser do not open a terminal.
+## How installation works
+
+The plugin installs Anchae from its official server. It reads the signed release
+list, downloads the newest public bundle from `get.dcode-labs.com`, checks it
+against the signed SHA-256, and builds a normal pacman package with the recipe in
+[`package/`](package/PKGBUILD). The build needs about 2 GB of free space in your
+cache folder, which is cleaned up afterwards. You can also select a local package
+folder.
+
+`anchae-bin` is not published on the AUR. A package with that name there does not
+come from us.
+
+## The panel
+
+Package operations open Omarchy's floating password terminal, which closes
+automatically on success. Only failures wait for a key to close. Opening the
+browser, checking updates, and changing the default browser do not open a terminal.
 Removal asks for confirmation inside the panel.
 
 The panel takes the whole screen and the keyboard, so it steps aside while a
@@ -34,16 +84,6 @@ keeps the selection button available if either scheme points elsewhere or
 the desktop cannot confirm the selection. Reading status never changes it.
 On Omarchy versions that route web links through `omarchy-browser.desktop`, the
 panel checks the browser those links are handed to.
-
-By default the plugin installs Anchae from its official server. It reads the
-signed release list, downloads the newest public bundle from
-`get.dcode-labs.com`, checks it against the signed SHA-256, and builds a normal
-pacman package with the recipe in [`package/`](package/PKGBUILD). The download is
-about 180 MB and the build needs about 2 GB of free space in your cache folder,
-which is cleaned up afterwards. Alternatively, select a local package folder.
-
-`anchae-bin` is not published on the AUR. A package with that name there does not
-come from us.
 
 ## Settings
 
@@ -174,11 +214,17 @@ The plugin is available under the [MIT License](LICENSE). The Anchae browser it
 installs is separate, proprietary software with its own terms and third-party
 licenses, installed in `/usr/share/licenses/anchae-bin/`.
 
+The page in the first screenshot is
+[Gyeongbokgung](https://en.wikipedia.org/wiki/Gyeongbokgung) by Wikipedia
+contributors, CC BY-SA 4.0. Its palace photo is by Seoul Tourism Archive (서울관광
+아카이브), KOGL Type 1.
+
 ## 한국어 안내
 
-막대의 안채 아이콘을 누르면 설치·열기·기본 브라우저 지정·업데이트·제거를 할 수
-있습니다. 설치와 제거 등 패키지 작업에만 암호 창이 나타납니다. 직접 설치한
-안채는 앱의 업데이터를 이용해 주세요. 제거해도 프로필은 남습니다.
+안채는 내 AI 에이전트와 함께 쓰는 무료 브라우저입니다. 막대의 집 아이콘을 누르면
+설치·열기·기본 브라우저 지정·업데이트·제거를 할 수 있습니다. 암호 창은 설치와
+제거 같은 패키지 작업에만 나타납니다. 직접 설치한 안채는 앱의 업데이터를 이용해
+주세요. 제거해도 프로필은 남습니다.
 
 한국어 환경에서는 한국어로 표시됩니다. 설정의 `language`를 `ko` 또는 `en`으로
 지정할 수도 있습니다. 업데이트 확인은 서명된 공개 정보만 받으며 개인 정보를
