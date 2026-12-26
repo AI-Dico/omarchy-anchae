@@ -1,0 +1,129 @@
+# The pacman hooks of systemd, desktop-file-utils and the icon theme handle sysusers, tmpfiles,
+# daemon-reload and the menu/icon caches. This file sets the sandbox mode and prints notes,
+# in Korean for ko* locales and in English otherwise, using the ASCII document names from PKGBUILD.
+
+PROC_SYS=/proc/sys
+# The optional switches may be absent; an unreadable or malformed value is unknown.
+read_knob() {
+  knob_path=$1
+  knob_value=
+  if [ ! -e "$knob_path" ]; then knob_value=absent; return; fi
+  knob_value=$(cat "$knob_path" 2>/dev/null && printf '@') || { knob_value=invalid; return; }
+  knob_value=${knob_value%@}
+  newline='
+'
+  case $knob_value in *"$newline") knob_value=${knob_value%"$newline"} ;; esac
+  case $knob_value in ''|*[!0-9]*) knob_value=invalid ;; esac
+  # policy_store uses uint64_t; reject overflow without shell arithmetic.
+  if [ "$knob_value" != invalid ]; then
+    knob_value=$(printf '%s' "$knob_value" | sed 's/^0*//')
+    [ -n "$knob_value" ] || knob_value=0
+    if [ ${#knob_value} -gt 20 ] || { [ ${#knob_value} -eq 20 ] && [ "$(printf '%s\n' "$knob_value" | LC_ALL=C awk '{ print ("x" $0 > "x18446744073709551615") ? 1 : 0 }')" = 1 ]; }; then knob_value=invalid; fi
+  fi
+}
+sandbox_classify() {
+  read_knob "$PROC_SYS/user/max_user_namespaces"; ns_max=$knob_value
+  read_knob "$PROC_SYS/kernel/unprivileged_userns_clone"; ns_clone=$knob_value
+  read_knob "$PROC_SYS/kernel/apparmor_restrict_unprivileged_userns"; ns_apparmor=$knob_value
+  if [ "$ns_max" = 0 ] || [ "$ns_clone" = 0 ]; then echo blocked
+  elif [ "$ns_max" = invalid ] || [ "$ns_max" = absent ] ||
+    { [ "$ns_clone" != absent ] && [ "$ns_clone" != 0 ] && [ "$ns_clone" != 1 ]; } ||
+    { [ "$ns_apparmor" != absent ] && [ "$ns_apparmor" != 0 ] && [ "$ns_apparmor" != 1 ]; }; then echo unknown
+  elif [ "$ns_apparmor" = 1 ]; then echo apparmor
+  else echo allowed; fi
+}
+sandbox_needs_suid() { [ "$(sandbox_classify)" != allowed ]; }
+
+sandbox_verify() {
+  sandbox_file=$1
+  if [ "$(stat -c '%u:%g %a' -- "$sandbox_file" 2>/dev/null)" != '0:0 4755' ]; then
+    if _anchae_ko; then echo "경고: chrome-sandbox 의 소유자·권한이 root:root 4755 가 아닙니다: $sandbox_file" >&2
+    else echo "WARNING: chrome-sandbox is not root:root 4755: $sandbox_file" >&2; fi
+  fi
+  mount_options=$(findmnt -n -o OPTIONS -T "$sandbox_file" 2>/dev/null | head -n 1) || mount_options=
+  if [ -z "$mount_options" ] && [ -r /proc/self/mountinfo ]; then
+    mount_options=$(awk -v path="$sandbox_file" '
+      { m=$5; gsub(/\\040/, " ", m); gsub(/\\011/, "\t", m); gsub(/\\134/, "\\", m);
+        if ((path == m || index(path, m == "/" ? "/" : m "/") == 1) && length(m) > n) { n=length(m); opts=$6 } }
+      END { print opts }' /proc/self/mountinfo)
+  fi
+  case ,$mount_options, in *,nosuid,*)
+    if _anchae_ko; then echo "경고: $sandbox_file 이 nosuid 파일시스템에 있어 SUID 샌드박스를 쓸 수 없습니다." >&2
+    else echo "WARNING: $sandbox_file is on a nosuid filesystem; the SUID sandbox cannot work." >&2; fi ;; esac
+}
+
+_anchae_sandbox=/opt/anchae/chrome-sandbox
+_anchae_sandbox_state=/run/anchae-sandbox-upgrade
+pre_upgrade() {
+  rm -f -- "$_anchae_sandbox_state"
+  if [ -f "$_anchae_sandbox" ] && [ ! -L "$_anchae_sandbox" ] &&
+     [ "$(stat -c '%u:%g %a' -- "$_anchae_sandbox" 2>/dev/null)" = '0:0 4755' ]; then
+    (umask 077; set -C; : > "$_anchae_sandbox_state") || return 1
+  fi
+}
+_anchae_apply_sandbox() {
+  [ -f "$_anchae_sandbox" ] && [ ! -L "$_anchae_sandbox" ] || return 0
+  if [ -f "$_anchae_sandbox_state" ] || sandbox_needs_suid; then
+    chown root:root -- "$_anchae_sandbox" && chmod 4755 -- "$_anchae_sandbox" || {
+      if _anchae_ko; then echo '경고: chrome-sandbox 를 root:root 4755 로 설정하지 못했습니다' >&2
+      else echo 'WARNING: could not set chrome-sandbox root:root 4755' >&2; fi
+      return 1
+    }
+    sandbox_verify "$_anchae_sandbox"
+  fi
+  rm -f -- "$_anchae_sandbox_state"
+}
+
+_anchae_ko() {
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+    ko*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+post_install() {
+  rm -f -- "$_anchae_sandbox_state"
+  _anchae_apply_sandbox || return 1
+  if _anchae_ko; then
+    cat <<'EOF'
+==> Anchae: /opt/anchae (실행: anchae) · 문서 /usr/share/doc/anchae/
+==> 업데이트는 패키지 관리자(pacman/AUR) 또는 오마치 안채 플러그인으로 한다 — 앱 안 업데이트는 쓰지 않는다.
+==> 기관 정책 /etc/anchae/policy.json 은 만들지 않았다 — install-permissions.md 대로 root 가 만든다.
+==> 감사 서비스(선택): systemctl enable --now anchae-auditd.socket anchae-auditd.service — auditd-install-check.md
+==> chrome-sandbox 권한은 샌드박스 지원에 따라 자동 설정 — package-install-remove.md
+EOF
+  else
+    cat <<'EOF'
+==> Anchae: /opt/anchae (run: anchae); docs: /usr/share/doc/anchae/
+==> Update with the package manager (pacman/AUR) or the Omarchy Anchae plugin; in-app update is disabled.
+==> No /etc/anchae/policy.json was created; root must create it following install-permissions.md.
+==> Optional audit service: systemctl enable --now anchae-auditd.socket anchae-auditd.service (auditd-install-check.md).
+==> chrome-sandbox permissions are selected automatically for sandbox support. See package-install-remove.md.
+EOF
+  fi
+}
+
+post_upgrade() {
+  _anchae_apply_sandbox || return 1
+  if _anchae_ko; then
+    cat <<'EOF'
+==> 실행 중인 Anchae 는 다시 시작한다(감사 서비스는 실행 파일을 파일 단위로 확인 — 옛 실행 파일은 거부).
+==> 감사 서비스를 쓰면: systemctl try-restart anchae-auditd.service
+==> chrome-sandbox 권한을 갱신 후 다시 설정했다.
+EOF
+  else
+    cat <<'EOF'
+==> Restart running Anchae instances (the audit service rejects the previous executable).
+==> If using the audit service: systemctl try-restart anchae-auditd.service
+==> chrome-sandbox permissions were reapplied after the upgrade.
+EOF
+  fi
+}
+
+post_remove() {
+  if _anchae_ko; then
+    printf '%s\n' '==> Anchae 를 삭제했다. 사용자 데이터(~/.config/DcodeLabs/Anchae 등)는 남겨 둔다.'
+  else
+    printf '%s\n' '==> Anchae was removed. User data (such as ~/.config/DcodeLabs/Anchae) is kept.'
+  fi
+}

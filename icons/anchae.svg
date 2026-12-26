@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Anchae public-edition small icon: enlarged lit window for 24px and below. -->
+  <rect width="64" height="64" rx="15" fill="#2f8a5b"/>
+  <path fill="#ffffff" d="M32 12 C33.3 12 34.5 12.5 35.5 13.3 L51 26 C52.3 27 53 28.5 53 30.2 V49 C53 51.8 50.8 54 48 54 H16 C13.2 54 11 51.8 11 49 V30.2 C11 28.5 11.7 27 13 26 L28.5 13.3 C29.5 12.5 30.7 12 32 12 Z"/>
+  <rect x="24" y="33" width="16" height="14" rx="3" fill="#ffc93c"/>
+</svg>

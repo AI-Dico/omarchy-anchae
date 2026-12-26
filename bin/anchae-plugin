@@ -1,0 +1,502 @@
+#!/bin/bash
+set -euo pipefail
+set -E
+umask 077
+
+ID=io.github.ai-dico.anchae
+SELF=$(realpath -- "${BASH_SOURCE[0]}")
+CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+[[ $CONFIG_HOME = /* ]] || CONFIG_HOME=$HOME/.config
+CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+[[ $CACHE_HOME = /* ]] || CACHE_HOME=$HOME/.cache
+CACHE=$CACHE_HOME/anchae-plugin
+RUNTIME=${XDG_RUNTIME_DIR:-$CACHE}/anchae-plugin
+ROOT=/opt/anchae
+DESKTOP_DIR=/usr/share/applications
+ORIGIN=https://get.dcode-labs.com
+# Removed on exit, so never take it from the environment.
+build_dir=''
+if [[ ${ANCHAE_PLUGIN_TEST:-} == 1 ]]; then
+  ROOT=${ANCHAE_PLUGIN_ROOT:-$ROOT}
+  DESKTOP_DIR=${ANCHAE_PLUGIN_DESKTOP_DIR:-$DESKTOP_DIR}
+  ORIGIN=${ANCHAE_PLUGIN_ORIGIN:-$ORIGIN}
+fi
+
+# The registry prefers bar entries over top-level plugins[] entries too.
+settings=$(jq -c --arg id "$ID" '
+  [(.bar.layout // {} | .[][]), (.plugins // [])[]]
+  | map(select(type == "object" and .id == $id)) | .[0] // {}
+' "$CONFIG_HOME/omarchy/shell.json" 2>/dev/null) || settings='{}'
+language=$(jq -r '.language // "auto"' <<<"$settings")
+if [[ $language == auto ]]; then
+  locale=${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}
+  [[ $locale == ko* ]] && language=ko || language=en
+fi
+tr_msg() { if [[ $language == ko ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+fail() {
+  local message
+  message=$(tr_msg "$1" "$2")
+  jq -cn --arg message "$message" '{ok:false,message:$message}'
+  printf 'anchae-plugin: %s\n' "$message" >&2
+  exit 1
+}
+
+install_info() {
+  kind=none version='' build=null
+  if [[ -e $ROOT/.install-files ]]; then
+    kind=direct
+  elif pacman -Q anchae-bin >/dev/null 2>&1; then
+    if [[ -f $ROOT/.install-kind && $(<"$ROOT/.install-kind") == pacman ]]; then
+      kind=pacman
+    else
+      kind=unknown
+    fi
+  elif [[ -e $ROOT ]]; then
+    kind=unknown
+  fi
+  local value=''
+  [[ ! -f $ROOT/app-build-version.txt ]] || value=$(<"$ROOT/app-build-version.txt")
+  value=${value%$'\r'}
+  if [[ $value =~ ^([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]{1,5})$ ]]; then
+    version=${BASH_REMATCH[1]}
+    build=$((10#${BASH_REMATCH[2]}))
+    (( build <= 65535 )) || build=null
+  fi
+}
+
+cached_update() {
+  local cached
+  cached=$(jq -ce '
+    select((.build | type) == "number" and .build >= 0 and .build <= 65535
+      and (.version | type) == "string" and (.checkedAt | type) == "string"
+      and (.expires | type) == "string")
+  ' "$CACHE/update.json" 2>/dev/null) || cached=null
+  # Recompute against the installed BUILD: installing an update clears the dot
+  # immediately, without a network request. Expired cached notices are hidden.
+  jq -cn --argjson cached "$cached" --argjson installed "$build" --arg now "$(date -u +%FT%TZ)" '
+    if $cached == null or $installed == null or $cached.expires <= $now
+    then {available:false,version:null,build:null,checkedAt:null}
+    else $cached | .available = (.build > $installed) end
+  '
+}
+
+operation_info() {
+  local op
+  op=$(jq -ce 'select(.state == "queued" or .state == "running" or .state == "done")' "$RUNTIME/operation.json" 2>/dev/null) || { printf null; return; }
+  # A terminal closed before the worker starts, or an interrupted worker, must
+  # never leave the panel disabled forever. No signals are sent to processes.
+  jq -cn --argjson op "$op" --argjson now "$(date +%s)" '
+    $op | if .state == "queued" and $now - .startedAt > 90
+      then .state="done" | .ok=false | .message=""
+      else . end
+  ' | while IFS= read -r value; do
+    local pid
+    pid=$(jq -r '.pid // empty' <<<"$value")
+    if [[ $(jq -r .state <<<"$value") == running && ! -d /proc/$pid ]]; then
+      jq -c '.state="done" | .ok=false | .message=""' <<<"$value"
+    else printf '%s\n' "$value"; fi
+  done | jq -c --argjson now "$(date +%s)" '
+    if .state == "done" and $now - (.finishedAt // .startedAt) > 600 then null else . end
+  '
+}
+
+# Newer Omarchy lists its own omarchy-browser.desktop for web links in the
+# Hyprland-specific list. That entry only hands links to the default browser
+# kept in mimeapps.list, so ask Omarchy which browser that is.
+resolve_browser() {
+  if [[ $1 == omarchy-browser.desktop ]]; then omarchy-cmd-default-browser 2>/dev/null
+  else printf '%s\n' "$1"; fi
+}
+
+# The generic xdg-settings backend can report only the HTTP handler. Don't
+# disable the panel button while HTTPS is still assigned to another browser.
+default_browser() {
+  local browser mime
+  browser=$(xdg-settings get default-web-browser 2>/dev/null) || { echo null; return; }
+  browser=$(resolve_browser "$browser") || { echo null; return; }
+  [[ $browser == anchae.desktop ]] || { echo false; return; }
+  for mime in x-scheme-handler/http x-scheme-handler/https; do
+    browser=$(xdg-mime query default "$mime" 2>/dev/null) || { echo null; return; }
+    browser=$(resolve_browser "$browser") || { echo null; return; }
+    [[ $browser == anchae.desktop ]] || { echo false; return; }
+  done
+  echo true
+}
+
+status() {
+  install_info
+  local default desktop=false problems='[]'
+  default=$(default_browser)
+  [[ ! -f $DESKTOP_DIR/anchae.desktop && ! -f ${XDG_DATA_HOME:-$HOME/.local/share}/applications/anchae.desktop ]] || desktop=true
+  if [[ $kind == unknown ]]; then
+    problems=$(jq -cn --arg m "$(tr_msg '설치 상태를 확인할 수 없습니다. 패키지와 설치 표시를 확인해 주세요.' 'Installation ownership is unclear. Check the package and install marker.')" '[$m]')
+  elif [[ $kind != none && ( $build == null || $desktop == false ) ]]; then
+    problems=$(jq -cn --arg m "$(tr_msg '버전 정보 또는 실행 항목이 없습니다.' 'Version information or the desktop entry is missing.')" '[$m]')
+  fi
+  jq -cn --arg kind "$kind" --arg version "$version" --argjson build "$build" \
+    --argjson default "$default" --argjson desktop "$desktop" --argjson update "$(cached_update)" \
+    --argjson problems "$problems" --argjson operation "$(operation_info)" --argjson settings "$settings" --arg language "$language" \
+    '{installKind:$kind,version:$version,build:$build,defaultBrowser:$default,desktopFile:$desktop,
+      update:$update,problems:$problems,operation:$operation,settings:$settings,language:$language}'
+}
+
+# Pinned SPKI DER keys from the official installer, current and spare.
+pubkey() {
+  if [[ ${ANCHAE_PLUGIN_TEST:-} == 1 && -n ${ANCHAE_PLUGIN_PUBKEYS_FILE:-} ]]; then
+    jq -er --arg id "$1" '.[$id] | select(type == "string" and length > 0)' "$ANCHAE_PLUGIN_PUBKEYS_FILE"
+    return
+  fi
+  case $1 in
+    29ca58db3e7bbd5a) echo 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYpU2FEAH/mZ2Tc0B6GTKeC7295at5uYPsfuOl01D+PZINgCJOrAiJrxCCM5pMeReLVYt9I7QHJ3eX2OnnylTpQ==' ;;
+    1232453d8c9d195f) echo 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEr1fNXpndXzv9RXBXGmILWU3YSaYTaMevtkTkXJJNvf69PVFlJ3ew1vxzHdnDiASDb84mtqfJMFeGlx22EJPfiw==' ;;
+    *) return 1 ;;
+  esac
+}
+
+# Same raw r||s -> DER conversion as install.sh. Verify the original bytes.
+write_der_sig() {
+  local fmt
+  fmt=$(awk -v sig="$1" 'BEGIN {
+    r=substr(sig,1,64); s=substr(sig,65,64)
+    r=strip(r); s=strip(s)
+    body="02" sprintf("%02x",length(r)/2) r "02" sprintf("%02x",length(s)/2) s
+    der="30" sprintf("%02x",length(body)/2) body
+    for(i=1;i<=length(der);i+=2)
+      printf "\\%03o", (index("0123456789abcdef",substr(der,i,1))-1)*16+index("0123456789abcdef",substr(der,i+1,1))-1
+  }
+  function strip(h) {
+    while(length(h)>2 && substr(h,1,2)=="00") h=substr(h,3)
+    return (index("89abcdef",substr(h,1,1)) ? "00" h : h)
+  }')
+  # shellcheck disable=SC2059 # Only octal escapes produced above.
+  printf "$fmt" > "$2"
+}
+
+fetch() {
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 10 --max-time 30 --retry 2 --max-filesize "$3" -o "$2" "$1" >&2 &&
+    [[ $(wc -c < "$2") -le $3 ]]
+}
+
+# Print the verified newest public release as {entry,expires,now}.
+latest_release() (
+  local tmp key_id sig b64 entry
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  [[ $ORIGIN == https://* && $ORIGIN != *[$'\r\n\t ']* ]] || fail '업데이트 주소가 잘못되었습니다.' 'Invalid update origin.'
+  local attempt verified=false
+  # release.json and its signature are published separately: retry the pair
+  # once, like install.sh, when publication briefly gives mismatched files.
+  for attempt in 1 2; do
+    if fetch "${ORIGIN%/}/anchae/stable/release.json" "$tmp/release.json" 262144 &&
+       fetch "${ORIGIN%/}/anchae/stable/release.json.sig" "$tmp/release.json.sig" 1024; then
+      key_id=$(jq -er '.keyId | select(type=="string" and test("^[0-9a-f]{16}$"))' "$tmp/release.json.sig" 2>/dev/null) || key_id=''
+      sig=$(jq -er '.sig | select(type=="string" and test("^[0-9a-f]{128}$"))' "$tmp/release.json.sig" 2>/dev/null) || sig=''
+      if [[ -n $key_id && -n $sig ]] && b64=$(pubkey "$key_id" 2>/dev/null); then
+        { echo '-----BEGIN PUBLIC KEY-----'; fold -w 64 <<<"$b64"; echo '-----END PUBLIC KEY-----'; } > "$tmp/pub.pem"
+        write_der_sig "$sig" "$tmp/sig.der"
+        if openssl dgst -sha256 -verify "$tmp/pub.pem" -signature "$tmp/sig.der" "$tmp/release.json" >/dev/null 2>&1; then
+          verified=true; break
+        fi
+      fi
+    fi
+    if [[ $attempt == 1 && ${ANCHAE_PLUGIN_TEST:-} != 1 ]]; then sleep 2; fi
+  done
+  [[ $verified == true ]] || fail '업데이트 정보를 받거나 서명을 확인하지 못했습니다.' 'Could not fetch or verify the update manifest.'
+  # Schema and mandatory entry checks follow release-manifest.mjs and the
+  # installer's stable/linux/x64/app, fully rolled out, non-withdrawn selection.
+  jq -e '
+    def uint($max): type=="number" and floor==. and .>=0 and .<=$max;
+    def utc: type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+      and (try (fromdateiso8601 | strftime("%Y-%m-%dT%H:%M:%SZ")) catch "") == .;
+    .schema==1 and (.issued|utc) and (.expires|utc) and .expires>.issued
+    and (.entries|type)=="array" and all(.entries[];
+      type=="object" and all(.product,.channel,.os,.arch,.variant,.notes; type=="string")
+      and (.product|length)>0 and (.variant|length)>0
+      and (.version|type)=="string" and (.version|test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+      and all(.version|split(".")[]; tonumber<=65535)
+      and (.build|uint(65535)) and (.size|uint(9007199254740991))
+      and (.rolloutPercent|uint(100)) and (.withdrawn|type)=="boolean" and (.released|utc)
+      and (.sha256|type)=="string" and (.sha256|test("^[0-9a-f]{64}$"))
+      and (.path|type)=="string" and (.path|test("^[A-Za-z0-9._/-]+$"))
+      and (.path|startswith("/")|not) and (.path|contains("..")|not)
+      and all(.path|split("/")[]; length>0 and .!=".")
+    )
+  ' "$tmp/release.json" >/dev/null 2>&1 || fail '매니페스트 형식이 잘못되었습니다.' 'Invalid manifest schema or fields.'
+  local expires now
+  expires=$(jq -r .expires "$tmp/release.json")
+  now=$(date -u +%FT%TZ)
+  [[ $now < $expires ]] || fail '업데이트 정보가 만료되었습니다.' 'The update manifest has expired.'
+  entry=$(jq -ce '[.entries[] | select(.product=="anchae" and .channel=="stable" and .os=="linux" and .arch=="x64" and .variant=="app" and .withdrawn==false and .rolloutPercent==100)] | max_by(.build) | select(.!=null)' "$tmp/release.json") || fail '공개 Linux 판이 없습니다.' 'No public Linux release is available.'
+  jq -cn --argjson entry "$entry" --arg now "$now" --arg expires "$expires" '{entry:$entry,now:$now,expires:$expires}'
+)
+
+check() (
+  local release cache_tmp
+  release=$(latest_release) || { printf '%s\n' "$release"; exit 1; }
+  install_info
+  mkdir -p -- "$CACHE"
+  cache_tmp=$(mktemp "$CACHE/.update.XXXXXX")
+  # All validation precedes the only write to the update cache.
+  jq -c --argjson installed "$build" \
+    '{available:($installed != null and .entry.build > $installed),version:.entry.version,build:.entry.build,checkedAt:.now,expires:.expires}' \
+    <<<"$release" > "$cache_tmp"
+  mv -f -- "$cache_tmp" "$CACHE/update.json"
+  cat "$CACHE/update.json"
+)
+
+write_operation() {
+  local tmp
+  mkdir -p -- "$RUNTIME"
+  tmp=$(mktemp "$RUNTIME/.operation.XXXXXX")
+  jq -cn --arg state "$1" --arg action "$action" --argjson ok "$2" --arg message "${3:-}" --argjson startedAt "${started_at:-$(date +%s)}" --argjson pid "$$" \
+    --argjson now "$(date +%s)" --arg token "${op_token:-}" \
+    '{state:$state,action:$action,ok:$ok,message:$message,startedAt:$startedAt,pid:$pid}
+      + (if $token != "" then {token:$token} else {} end)
+      + (if $state == "done" then {finishedAt:$now} else {} end)' > "$tmp"
+  mv -f -- "$tmp" "$RUNTIME/operation.json"
+}
+
+guard_package() {
+  install_info
+  [[ $kind != direct ]] || fail '직접 설치한 안채입니다. 앱의 업데이터를 이용해 주세요.' 'This is a direct install. Use the app updater.'
+  [[ $kind != unknown ]] || fail '설치 소유권을 확인한 뒤 다시 시도해 주세요.' 'Resolve the installation ownership before changing packages.'
+  [[ $action == install || $kind == pacman ]] || fail '관리할 안채 패키지가 없습니다.' 'No managed Anchae package is installed.'
+}
+
+local_package() {
+  local dir file newest=''
+  dir=$(jq -r '.localPackageDir // ""' <<<"$settings")
+  [[ $dir == /* && -d $dir ]] || fail '로컬 패키지 폴더를 확인해 주세요.' 'Choose an existing absolute local package folder.'
+  shopt -s nullglob
+  for file in "$dir"/anchae-bin-*.pkg.tar.zst; do
+    [[ -f $file && ! -L $file ]] || continue
+    [[ -z $newest || $file -nt $newest ]] && newest=$file
+  done
+  [[ -n $newest ]] || fail '폴더에 안채 패키지 파일이 없습니다.' 'No anchae-bin-*.pkg.tar.zst regular file in the folder.'
+  package=$newest
+}
+
+# Build the newest signed release with the bundled recipe. Leaves $package empty
+# when the installed BUILD is already that new, so nothing is ever downgraded.
+official_package() {
+  local release new_version new_build sha path recipe
+  release=$(latest_release) || { printf '%s\n' "$release"; exit 1; }
+  IFS=$'\t' read -r new_version new_build sha path < <(jq -r '.entry | [.version,.build,.sha256,.path] | @tsv' <<<"$release")
+  package=''
+  if [[ $kind == pacman && $build != null ]] && (( build >= new_build )); then return 0; fi
+  # The recipe derives its download address from the version and BUILD.
+  [[ $path == "anchae/stable/linux/x64/app/anchae-$new_version-$new_build-linux-x64.tar.xz" ]] ||
+    fail '받을 파일의 주소가 예상과 다릅니다. 플러그인을 업데이트해 주세요.' 'Unexpected download address. Please update this plugin.'
+  # Ask for the password now rather than after the download.
+  sudo -v >&2
+  # Omarchy ships base-devel; restore it when it was removed.
+  command -v fakeroot >/dev/null || sudo pacman -S --noconfirm --needed base-devel >&2
+  # makepkg reports real paths, and the cache folder may be a symlink.
+  mkdir -p -- "$CACHE"
+  build_dir=$(realpath -- "$CACHE")/package
+  rm -rf -- "$build_dir"
+  mkdir -- "$build_dir"
+  recipe=${SELF%/*}/../package
+  cp -- "$recipe/anchae-bin.install" "$build_dir/"
+  sed -e "s/^_version=.*/_version=$new_version/" -e "s/^_build=.*/_build=$new_build/" \
+    -e "s/^sha256sums=.*/sha256sums=('$sha')/" "$recipe/PKGBUILD" > "$build_dir/PKGBUILD"
+  # Personal makepkg settings must not move, rename or sign this package.
+  local -a make=(env -u ANCHAE_BIN_LOCAL PKGDEST="$build_dir" SRCDEST="$build_dir" BUILDDIR="$build_dir" PKGEXT=.pkg.tar.zst
+    makepkg -D "$build_dir" --nosign)
+  "${make[@]}" --syncdeps --noconfirm >&2
+  package=$("${make[@]}" --packagelist)
+  [[ $package == "$build_dir/anchae-bin-$new_version.$new_build-"*.pkg.tar.zst && -f $package && ! -L $package ]] ||
+    fail '만든 패키지를 찾지 못했습니다.' 'Could not find the built package.'
+}
+
+floating_terminal() {
+  if command -v omarchy-launch-floating-terminal >/dev/null; then
+    setsid omarchy-launch-floating-terminal "$1"
+  else
+    # This host has only the presentation launcher. Reuse its terminal argv
+    # without the logo/Done wrapper; never wait for a key on success.
+    setsid uwsm-app -- xdg-terminal-exec --app-id=org.omarchy.terminal --title=Omarchy -e bash -c "$1"
+  fi
+}
+
+package_launch() {
+  action=$1
+  guard_package
+  local source package='' command op
+  source=$(jq -r '.packageSource // "official"' <<<"$settings")
+  [[ $action == uninstall || $source == official || $source == local ]] || fail '패키지 출처가 잘못되었습니다.' 'Invalid package source.'
+  if [[ $action != uninstall && $source == local ]]; then local_package; fi
+  mkdir -p -- "$RUNTIME"
+  exec 9>"$RUNTIME/package.lock"
+  flock -n 9 || fail '패키지 작업이 진행 중입니다.' 'A package operation is already running.'
+  op=$(operation_info)
+  [[ $(jq -r '.state // ""' <<<"$op") == "done" || $op == null ]] || fail '패키지 작업이 진행 중입니다.' 'A package operation is already running.'
+  # The token ties the worker and this launcher to this request only, so an
+  # expired or superseded request can neither run nor overwrite a newer one.
+  op_token="$(date +%s%N).$$"
+  write_operation queued null
+  # Pass one Bash command string; the worker passes package paths as argv.
+  printf -v command '%q ' "$SELF" _package "$action" "$source" "$package" "$op_token"
+  # Human messages and package logs use stderr; keep the worker's JSON out of
+  # the password terminal. The public command returns its own launch JSON.
+  # shellcheck disable=SC2016 # Expand the exit status in the terminal, not in this launcher.
+  command+='>/dev/null; code=$?; if (( code != 0 )); then printf "작업 실패 / Operation failed.\n아무 키나 누르면 닫힙니다 / Press any key to close\n" >&2; read -rsn1; fi; exit "$code"'
+  # The queued record now guards against a second launch; release the lock so
+  # the worker inside the terminal can take it. Real launchers (uwsm-app runs
+  # systemd-run --scope in the foreground) block until the terminal closes and
+  # return its exit code, so holding the lock here deadlocked the worker.
+  flock -u 9
+  exec 9>&-
+  local pid rc i
+  floating_terminal "$command" >/dev/null 2>&1 </dev/null &
+  pid=$!
+  # Only an exit within the first moments means the window never opened; a
+  # terminal that is still running (or closed cleanly) was launched.
+  for ((i = 0; i < 20; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if ! kill -0 "$pid" 2>/dev/null; then
+    rc=0; wait "$pid" || rc=$?
+    if (( rc != 0 )); then
+      # Re-take the lock: a worker that started holds it, and only our own
+      # still-queued request may be marked as never opened.
+      exec 9>"$RUNTIME/package.lock"
+      if flock -w 2 9 && [[ $(jq -r '(.state // "") + " " + (.token // "")' "$RUNTIME/operation.json" 2>/dev/null) == "queued $op_token" ]]; then
+        write_operation "done" false
+        fail '암호 창을 열지 못했습니다.' 'Could not open the password window.'
+      fi
+      exec 9>&-
+    fi
+  fi
+  jq -cn '{ok:true,launched:true}'
+}
+
+finish_operation() {
+  local ok=false
+  if [[ $1 == 0 ]]; then ok=true; fi
+  if [[ -n ${build_dir:-} ]]; then rm -rf -- "$build_dir"; fi
+  write_operation "done" "$ok" "${result_message:-}"
+}
+
+package_run() {
+  action=${1:-}; local source=${2:-} package=${3:-}; op_token=${4:-}
+  [[ $action == install || $action == update || $action == uninstall ]] || fail '잘못된 작업입니다.' 'Invalid package operation.'
+  mkdir -p -- "$RUNTIME"
+  exec 9>"$RUNTIME/package.lock"
+  flock -w 10 9 || fail '패키지 작업이 진행 중입니다.' 'A package operation is already running.'
+  # A launched request runs only while it is still the queued one; a request
+  # that expired (another launch took over) must not run or touch the record.
+  if [[ -n $op_token ]]; then
+    [[ $(jq -r '(.state // "") + " " + (.token // "")' "$RUNTIME/operation.json" 2>/dev/null) == "queued $op_token" ]] ||
+      fail '오래된 요청이라 실행하지 않았습니다. 다시 시도해 주세요.' 'This request expired and was not run. Please try again.'
+  fi
+  started_at=$(date +%s)
+  write_operation running null
+  trap 'finish_operation "$?"' EXIT
+  guard_package
+  case $action in
+    uninstall)
+      sudo pacman -R --noconfirm anchae-bin >&2
+      result_message=$(tr_msg '제거했습니다. 프로필은 DcodeLabs/Anchae 및 AnchaeProfiles 폴더에 남아 있습니다.' 'Removed. Profiles in DcodeLabs/Anchae and AnchaeProfiles are kept.')
+      ;;
+    install|update)
+      if [[ $source == local ]]; then
+        [[ $package == /* && -f $package && ! -L $package && ${package##*/} == anchae-bin-*.pkg.tar.zst ]] || fail '로컬 패키지 파일을 확인해 주세요.' 'Invalid local package file.'
+      elif [[ $source == official ]]; then
+        official_package
+      else fail '패키지 출처가 잘못되었습니다.' 'Invalid package source.'; fi
+      if [[ -n $package ]]; then
+        sudo pacman -U --noconfirm --needed -- "$package" >&2
+        result_message=$(tr_msg '패키지 작업을 마쳤습니다.' 'Package operation completed.')
+      else
+        result_message=$(tr_msg '이미 최신 판입니다.' 'Already up to date.')
+      fi
+      ;;
+  esac
+  printf '%s\n' "$result_message" >&2
+  jq -cn --arg message "$result_message" '{ok:true,message:$message}'
+}
+
+set_default() {
+  [[ -f $DESKTOP_DIR/anchae.desktop || -f ${XDG_DATA_HOME:-$HOME/.local/share}/applications/anchae.desktop ]] || fail '안채 실행 항목이 없습니다.' 'The Anchae desktop entry is missing.'
+  # As Omarchy does: leave the desktop-specific list out, so xdg-settings checks
+  # the browser it just wrote and not the routing entry read before it.
+  local -a plain=(env -u BROWSER XDG_CURRENT_DESKTOP=)
+  "${plain[@]}" xdg-settings set default-web-browser anchae.desktop >&2 || true
+  local mime
+  for mime in x-scheme-handler/http x-scheme-handler/https; do
+    if [[ $("${plain[@]}" xdg-mime query default "$mime" 2>/dev/null || true) != anchae.desktop ]]; then
+      xdg-mime default anchae.desktop "$mime" >&2 || fail '기본 브라우저를 지정하지 못했습니다.' 'Could not set the default browser.'
+    fi
+  done
+  [[ $(default_browser) == true ]] || fail '기본 브라우저와 웹 주소 연결을 확인하지 못했습니다.' 'Could not verify the default browser and URL associations.'
+  jq -cn --arg message "$(tr_msg '기본 브라우저로 지정했습니다.' 'Anchae is now the default browser.')" '{ok:true,defaultBrowser:true,message:$message}'
+}
+
+notify_wait() {
+  install_info
+  [[ $kind == pacman ]] || return 0
+  [[ $(jq -r '.checkUpdates != false' <<<"$settings") == true ]] || return 0
+  local update b history='[]' line sent=false
+  update=$(cached_update)
+  [[ $(jq -r .available <<<"$update") == true ]] || return 0
+  b=$(jq -r .build <<<"$update")
+  mkdir -p -- "$CACHE"
+  exec 8>"$CACHE/notify.lock"
+  flock -n 8 || return 0
+  history=$(jq -ce 'select(type=="array")' "$CACHE/notified.json" 2>/dev/null) || history='[]'
+  jq -e --argjson b "$b" 'index($b)!=null' <<<"$history" >/dev/null && return 0
+  while IFS= read -r line; do
+    if [[ $sent == false && $line =~ ^[0-9]+$ && $line != 0 ]]; then
+      local tmp
+      tmp=$(mktemp "$CACHE/.notified.XXXXXX")
+      jq -c --argjson b "$b" '. + [$b] | unique' <<<"$history" > "$tmp"
+      mv -f -- "$tmp" "$CACHE/notified.json"
+      sent=true
+      flock -u 8
+    elif [[ $sent == true && $line == default ]]; then
+      omarchy-shell shell summon "$ID" '{}' >/dev/null 2>&1 || true
+    fi
+  done < <(notify-send -p -a Anchae -i web-browser -A "default=$(tr_msg '열기' 'Open')" -- \
+    "$(tr_msg '안채 새 판이 있습니다' 'Anchae update available')" \
+    "$(jq -r .version <<<"$update") (BUILD $b) — $(tr_msg '눌러서 업데이트하세요.' 'Click to review the update.')" 2>/dev/null || true)
+}
+
+# Keep stdout machine-readable even when an external tool fails unexpectedly.
+trap 'fail "작업을 마치지 못했습니다. 다시 시도해 주세요." "The operation failed. Please try again."' ERR
+
+case ${1:-} in
+  status) status ;;
+  check) check || exit $? ;;
+  install|update|uninstall) package_launch "$1" ;;
+  _package) shift; package_run "$@" ;;
+  set-default) set_default ;;
+  open)
+    install_info
+    [[ $kind != none ]] || fail '먼저 안채를 설치해 주세요.' 'Install Anchae first.'
+    args=()
+    [[ $# -le 2 ]] || fail '주소는 하나만 지정해 주세요.' 'Supply at most one URL.'
+    [[ $# == 1 ]] || args+=("$2")
+    # The desktop launch preserves the shipped locale and app identity.
+    # Wait for gtk-launch's short-lived launcher to report failure. Without
+    # --wait, setsid -f hides its child's exit status and defeats the fallback.
+    if command -v gtk-launch >/dev/null &&
+       setsid -f -w gtk-launch anchae "${args[@]}" >/dev/null 2>&1 </dev/null; then
+      :
+    elif [[ -x $ROOT/anchae ]] &&
+         setsid -f "$ROOT/anchae" "${args[@]}" >/dev/null 2>&1 </dev/null; then
+      :
+    else
+      fail '안채를 열지 못했습니다. 실행 파일을 확인해 주세요.' 'Could not open Anchae. Check the executable.'
+    fi
+    jq -cn '{ok:true}'
+    ;;
+  notify)
+    setsid -f "$SELF" _notify >/dev/null 2>&1 </dev/null
+    jq -cn '{ok:true}'
+    ;;
+  _notify) notify_wait ;;
+  *) fail '알 수 없는 명령입니다.' 'Unknown command.' ;;
+esac

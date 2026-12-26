@@ -1,0 +1,211 @@
+# Public binary bundle; self-contained (copy this file and anchae-bin.install anywhere).
+# makepkg consumes metadata and supplies srcdir/pkgdir when sourcing this file.
+# shellcheck disable=SC2034,SC2154
+pkgname=anchae-bin
+_version=1.0.1
+_build=33
+pkgver=${_version}.${_build}
+pkgrel=1
+pkgdesc='WebMCP agent browser — public Linux binary bundle'
+arch=('x86_64')
+url='https://dcode-labs.com/anchae/docs/install/'
+license=('LicenseRef-DcodeLabs-Proprietary' 'BSD-3-Clause')
+provides=('anchae')
+conflicts=('anchae')
+# systemd is added for the sysusers/tmpfiles pacman hooks; wayland provides libwayland-client.
+depends=(
+  alsa-lib at-spi2-core cairo curl dbus expat glib2 glibc libcups libgcc libstdc++ libx11 libxcb libxcomposite libxdamage
+  libxext libxfixes libxkbcommon libxrandr mesa nspr nss openssl pango systemd systemd-libs wayland
+)
+optdepends=(
+  'polkit: confirm external (CDP) connections; also needs a desktop authentication agent'
+  'xdg-utils: open external links and downloaded files'
+  'noto-fonts-cjk: Korean, Chinese and Japanese fonts'
+  'gtk3: GTK integration such as file dialogs'
+  'krb5: Kerberos (Negotiate) sign-in'
+  'libpulse: audio output'
+)
+makedepends=('python')
+options=('!debug' '!strip' '!lto')
+install=anchae-bin.install
+_archive=anchae-${_version}-${_build}-linux-x64.tar.xz
+source=("${_archive}::https://get.dcode-labs.com/anchae/stable/linux/x64/app/${_archive}")
+# Published BUILD 33 archive SHA-256; update it with every _build bump.
+sha256sums=('5399b1653e30b81cdc9f27406991016dea1d0c63889f250bbeeed03ae0fba2ce')
+if [[ -n ${ANCHAE_BIN_LOCAL:-} ]]; then
+  [[ $ANCHAE_BIN_LOCAL == /* && -f $ANCHAE_BIN_LOCAL ]] || {
+    printf '%s\n' 'ANCHAE_BIN_LOCAL must be an absolute path to a bundle tar.xz' >&2
+    return 1
+  }
+  # Read the version and BUILD from the local bundle name (anchae-linux-<version>-<BUILD>-<time>.tar.xz).
+  # No pkgver(): makepkg would rewrite the pkgver= line. prepare() checks the real bundle version.
+  [[ ${ANCHAE_BIN_LOCAL##*/} =~ ^anchae-linux-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-[0-9-]+\.tar\.xz$ ]] || {
+    printf '%s\n' 'ANCHAE_BIN_LOCAL file name must be anchae-linux-<version>-<build>-<time>.tar.xz' >&2
+    return 1
+  }
+  _version=${BASH_REMATCH[1]} _build=${BASH_REMATCH[2]}
+  pkgver=${_version}.${_build}
+  _archive=anchae-${_version}-${_build}-linux-x64.tar.xz
+  source=("${_archive}::file://${ANCHAE_BIN_LOCAL}")
+  # Local testing explicitly selects the input. Still verify every bundled file below.
+  sha256sums=('SKIP')
+fi
+
+_bundle_root() {
+  local roots=("$srcdir"/anchae-linux-*)
+  [[ ${#roots[@]} == 1 && -d ${roots[0]} && ! -L ${roots[0]} ]] || return 1
+  printf '%s\n' "${roots[0]}"
+}
+
+_verify_bundle() {
+  local bundle
+  bundle=$(_bundle_root) || return 1
+  python3 -I - "$bundle" <<'PY_VERIFY'
+import hashlib
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import sys
+
+root = Path(sys.argv[1])
+try:
+    manifest = root / 'SHA256SUMS'
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError('missing regular SHA256SUMS')
+    expected = {}
+    for line in manifest.read_text(encoding='utf-8').splitlines():
+        match = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
+        if not match:
+            raise ValueError('invalid SHA256SUMS line')
+        digest, name = match.groups()
+        path = PurePosixPath(name)
+        if path.is_absolute() or any(p in ('', '.', '..') for p in name.split('/')) or name in expected:
+            raise ValueError('unsafe or duplicate manifest path: ' + name)
+        expected[name] = digest
+    actual = set()
+    for path in root.rglob('*'):
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith('system/') and relative != 'system/usr' and not relative.startswith('system/usr/'):
+            raise ValueError('system paths must be under /usr: ' + relative)
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            raise ValueError('link or special file: ' + str(path))
+        if stat.S_ISREG(mode) and path != manifest:
+            actual.add(path.relative_to(root).as_posix())
+    if actual != set(expected):
+        raise ValueError('SHA256SUMS does not exactly cover the bundle')
+    for name, digest in expected.items():
+        hashed = hashlib.sha256()
+        with (root / name).open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                hashed.update(chunk)
+        if hashed.hexdigest() != digest:
+            raise ValueError('SHA256SUMS mismatch: ' + name)
+    for name in ('app', 'system', 'docs', 'LICENSES'):
+        if not (root / name).is_dir():
+            raise ValueError('missing directory: ' + name)
+    for name in ('app/anchae', 'app/anchae-audit', 'app/anchae-auditd', 'app/chrome-sandbox',
+                 'app/app-build-version.txt', 'system/usr/share/applications/anchae.desktop',
+                 'system/usr/lib/systemd/system/anchae-auditd.service',
+                 'system/usr/lib/systemd/system/anchae-auditd.socket',
+                 'system/usr/lib/sysusers.d/anchae.conf', 'system/usr/lib/tmpfiles.d/anchae.conf',
+                 'system/usr/share/icons/hicolor/scalable/apps/anchae.svg',
+                 'system/usr/share/polkit-1/actions/io.github.ai_dico.anchae.open-cdp.policy',
+                 'app/agent-relay/anchae-mcp', 'app/agent-relay/manifest.json'):
+        if name not in expected:
+            raise ValueError('missing file: ' + name)
+    for name in expected:
+        if name.startswith('system/') and not name.startswith('system/usr/'):
+            raise ValueError('system files must be under /usr: ' + name)
+    for name in ('.install-files', '.install-kind'):
+        if (root / 'app' / name).exists():
+            raise ValueError('bundle contains an installed-state marker: ' + name)
+    version = (root / 'app/app-build-version.txt').read_text().strip()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+', version):
+        raise ValueError('invalid bundle version: ' + version)
+except (OSError, UnicodeError, ValueError) as error:
+    sys.exit('anchae-bin: ' + str(error))
+PY_VERIFY
+}
+
+prepare() {
+  _verify_bundle && _check_version
+}
+
+_check_version() {
+  local bundle version
+  bundle=$(_bundle_root) || return 1
+  version=$(<"$bundle/app/app-build-version.txt")
+  [[ $version == "${_version}+${_build}" ]] || {
+    printf 'Bundle version %s does not match PKGBUILD version %s+%s\n' "$version" "$_version" "$_build" >&2
+    return 1
+  }
+}
+
+package() {
+  _verify_bundle || return 1
+  local bundle
+  bundle=$(_bundle_root) || return 1
+  install -d -m 0755 "$pkgdir/opt/anchae" "$pkgdir/usr/bin" \
+    "$pkgdir/usr/share/doc/anchae" "$pkgdir/usr/share/licenses/$pkgname"
+  cp -a "$bundle/app/." "$pkgdir/opt/anchae/"
+  cp -a "$bundle/system/." "$pkgdir/"
+  # BEGIN docs mapping
+  (
+  LC_ALL=C
+  local doc relative target
+  while IFS= read -r -d '' doc; do
+    relative=${doc#"$bundle/docs/"}
+    case $relative in
+      TPM2-장치키-선택.md) target=tpm2-device-key.md ;;
+      anchae-auditd-설치-점검.md) target=auditd-install-check.md ;;
+      journald-보존-봉인.md) target=journald-retention-seal.md ;;
+      감사-서비스-안내.md) target=audit-service.md ;;
+      레지스트리-대응표.md) target=registry-map.md ;;
+      설치-권한-안내.md) target=install-permissions.md ;;
+      패키지-설치-삭제.md) target=package-install-remove.md ;;
+      *)
+        if [[ $relative == *[!$'\001'-$'\177']* ]]; then
+          printf 'anchae-bin: unmapped non-ASCII documentation path: %s\n' "$relative" >&2
+          exit 1
+        fi
+        target=$relative ;;
+    esac
+    if [[ -d $doc ]]; then
+      install -d -m 0755 "$pkgdir/usr/share/doc/anchae/$target" || exit 1
+    else
+      cp -a "$doc" "$pkgdir/usr/share/doc/anchae/$target" || exit 1
+    fi
+  done < <(find "$bundle/docs" -mindepth 1 -print0)
+  ) || return 1
+  # END docs mapping
+  cp -a "$bundle/LICENSES/." "$pkgdir/usr/share/licenses/$pkgname/"
+  chmod -R u=rwX,go=rX,ug-s,-t "$pkgdir"
+  chmod 0755 "$pkgdir/opt/anchae/chrome-sandbox"
+  printf 'pacman\n' >"$pkgdir/opt/anchae/.install-kind"
+  chmod 0644 "$pkgdir/opt/anchae/.install-kind"
+  # Relative links.
+  ln -s ../../opt/anchae/anchae "$pkgdir/usr/bin/anchae"
+  ln -s ../../opt/anchae/anchae-audit "$pkgdir/usr/bin/anchae-audit"
+  # Bundle install.sh writes .install-files for direct installation; pacman owns this tree instead.
+  # No --incognito implementation exists in the app: do not advertise a private-window action.
+  python3 -I - "$pkgdir/usr/share/applications/anchae.desktop" <<'PY_DESKTOP'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+lines = path.read_text().splitlines()
+registered = any(line.startswith('MimeType=') and 'x-scheme-handler/http;' in line for line in lines)
+replacements = {
+    'Exec': '/opt/anchae/anchae' + (' %U' if registered else ''),
+    'Icon': 'anchae',
+    'StartupWMClass': 'anchae',
+}
+if registered:
+    replacements['MimeType'] = 'text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;'
+# Preserve names, translations and metadata from the public bundle's main entry.
+lines = lines[:next((i for i, line in enumerate(lines) if line.startswith('[Desktop Action ')), len(lines))]
+lines = [line for line in lines if line.split('=', 1)[0] not in (*replacements, 'MimeType', 'Actions')
+         and not line.startswith('#')]
+path.write_text('\n'.join(lines + [key + '=' + value for key, value in replacements.items()]) + '\n')
+PY_DESKTOP
+}

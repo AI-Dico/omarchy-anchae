@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.ai-dico.anchae",
+  "name": "Anchae",
+  "author": "Dico",
+  "version": "0.1.0",
+  "description": "Install, open and manage the Anchae agent browser with signed update notices.",
+  "homepage": "https://github.com/AI-Dico/omarchy-anchae",
+  "kinds": ["service", "panel", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "panel": "Panel.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Anchae",
+    "description": "Manage the Anchae browser",
+    "category": "Applications",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "packageSource": "official",
+      "localPackageDir": "",
+      "checkUpdates": true,
+      "language": "auto"
+    },
+    "schema": [
+      { "key": "packageSource", "type": "enum", "label": "Package source", "options": ["official", "local"], "defaultValue": "official" },
+      { "key": "localPackageDir", "type": "string", "label": "Local package folder", "defaultValue": "", "description": "Newest anchae-bin-*.pkg.tar.zst by modification time; used only with local." },
+      { "key": "checkUpdates", "type": "boolean", "label": "Check for updates", "defaultValue": true },
+      { "key": "language", "type": "enum", "label": "Language", "options": ["auto", "ko", "en"], "defaultValue": "auto" }
+    ]
+  }
+}
