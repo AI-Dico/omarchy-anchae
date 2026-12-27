@@ -14,12 +14,18 @@ RUNTIME=${XDG_RUNTIME_DIR:-$CACHE}/anchae-plugin
 ROOT=/opt/anchae
 DESKTOP_DIR=/usr/share/applications
 ORIGIN=https://get.dcode-labs.com
+# Far above any real release (about 190 MB, 600 MB unpacked), so neither a
+# download nor its contents can fill the disk.
+MAX_ARCHIVE=$((512 * 1024 * 1024))
+MAX_UNPACKED=$((2 * 1024 * 1024 * 1024))
 # Removed on exit, so never take it from the environment.
 build_dir=''
 if [[ ${ANCHAE_PLUGIN_TEST:-} == 1 ]]; then
   ROOT=${ANCHAE_PLUGIN_ROOT:-$ROOT}
   DESKTOP_DIR=${ANCHAE_PLUGIN_DESKTOP_DIR:-$DESKTOP_DIR}
   ORIGIN=${ANCHAE_PLUGIN_ORIGIN:-$ORIGIN}
+  MAX_ARCHIVE=${ANCHAE_PLUGIN_MAX_ARCHIVE:-$MAX_ARCHIVE}
+  MAX_UNPACKED=${ANCHAE_PLUGIN_MAX_UNPACKED:-$MAX_UNPACKED}
 fi
 
 # The registry prefers bar entries over top-level plugins[] entries too.
@@ -172,10 +178,23 @@ write_der_sig() {
   printf "$fmt" > "$2"
 }
 
+# fetch URL FILE MAX_BYTES [MAX_SECONDS]
 fetch() {
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --connect-timeout 10 --max-time 30 --retry 2 --max-filesize "$3" -o "$2" "$1" >&2 &&
+  # The file size limit also stops a server that never announces its length.
+  (ulimit -f $(($3 / 1024 + 1024)) && curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 10 --max-time "${4:-30}" --retry 2 --max-filesize "$3" -o "$2" "$1" >&2) &&
     [[ $(wc -c < "$2") -le $3 ]]
+}
+
+sha256_of() { local sum; sum=$(sha256sum < "$1") && printf '%s' "${sum%% *}"; }
+
+# An empty folder of our own; finish_operation removes it.
+new_build_dir() {
+  # makepkg reports real paths, and the cache folder may be a symlink.
+  mkdir -p -- "$CACHE"
+  build_dir=$(realpath -- "$CACHE")/package
+  rm -rf -- "$build_dir"
+  mkdir -- "$build_dir"
 }
 
 # Print the verified newest public release as {entry,expires,now}.
@@ -264,43 +283,79 @@ guard_package() {
   [[ $action == install || $kind == pacman ]] || fail '관리할 안채 패키지가 없습니다.' 'No managed Anchae package is installed.'
 }
 
+# The package runs as root, so the user names it by content, not by file name or time.
+check_local_digest() {
+  [[ $local_sha =~ ^[0-9a-f]{64}$ ]] || fail '설정에 로컬 패키지의 SHA-256 값을 적어 주세요(sha256sum 파일).' 'Set the SHA-256 of the local package in the settings (sha256sum FILE).'
+}
+
 local_package() {
-  local dir file newest=''
+  local dir file
+  local_sha=$(jq -r '.localPackageSha256 // "" | ascii_downcase' <<<"$settings")
+  check_local_digest
   dir=$(jq -r '.localPackageDir // ""' <<<"$settings")
   [[ $dir == /* && -d $dir ]] || fail '로컬 패키지 폴더를 확인해 주세요.' 'Choose an existing absolute local package folder.'
   shopt -s nullglob
   for file in "$dir"/anchae-bin-*.pkg.tar.zst; do
     [[ -f $file && ! -L $file ]] || continue
-    [[ -z $newest || $file -nt $newest ]] && newest=$file
+    [[ $(stat -c %s -- "$file") -le $MAX_ARCHIVE ]] || continue
+    if [[ $(sha256_of "$file") == "$local_sha" ]]; then package=$file; return 0; fi
   done
-  [[ -n $newest ]] || fail '폴더에 안채 패키지 파일이 없습니다.' 'No anchae-bin-*.pkg.tar.zst regular file in the folder.'
-  package=$newest
+  fail '폴더에 SHA-256 값이 맞는 안채 패키지가 없습니다.' 'No anchae-bin-*.pkg.tar.zst in the folder matches the configured SHA-256.'
+}
+
+# Install a private copy that was checked after copying, so the file in the
+# user's folder cannot be swapped between the check and pacman. $local_sha is
+# the digest chosen at launch, not whatever the settings say by now.
+private_local_package() {
+  local copy
+  check_local_digest
+  [[ $(realpath -- "$package") != "$(realpath -m -- "$CACHE")"/* ]] ||
+    fail '플러그인의 임시 폴더 밖에 있는 패키지를 골라 주세요.' 'Keep the local package outside the cache folder of this plugin.'
+  [[ $(stat -c %s -- "$package") -le $MAX_ARCHIVE ]] || fail '로컬 패키지 파일이 너무 큽니다.' 'The local package file is too large.'
+  new_build_dir
+  copy=$build_dir/${package##*/}
+  head -c "$((MAX_ARCHIVE + 1))" -- "$package" > "$copy"
+  [[ $(sha256_of "$copy") == "$local_sha" ]] || fail '로컬 패키지의 SHA-256 값이 설정과 다릅니다.' 'The local package does not match the configured SHA-256.'
+  package=$copy
 }
 
 # Build the newest signed release with the bundled recipe. Leaves $package empty
 # when the installed BUILD is already that new, so nothing is ever downgraded.
 official_package() {
-  local release new_version new_build sha path recipe
+  local release new_version new_build sha path size recipe archive unpacked
   release=$(latest_release) || { printf '%s\n' "$release"; exit 1; }
-  IFS=$'\t' read -r new_version new_build sha path < <(jq -r '.entry | [.version,.build,.sha256,.path] | @tsv' <<<"$release")
+  IFS=$'\t' read -r new_version new_build sha path size < <(jq -r '.entry | [.version,.build,.sha256,.path,.size] | @tsv' <<<"$release")
   package=''
   if [[ $kind == pacman && $build != null ]] && (( build >= new_build )); then return 0; fi
   # The recipe derives its download address from the version and BUILD.
   [[ $path == "anchae/stable/linux/x64/app/anchae-$new_version-$new_build-linux-x64.tar.xz" ]] ||
     fail '받을 파일의 주소가 예상과 다릅니다. 플러그인을 업데이트해 주세요.' 'Unexpected download address. Please update this plugin.'
+  (( size > 0 && size <= MAX_ARCHIVE )) || fail '받을 파일의 크기가 예상과 다릅니다. 플러그인을 업데이트해 주세요.' 'Unexpected download size. Please update this plugin.'
   # Ask for the password now rather than after the download.
   sudo -v >&2
   # Omarchy ships base-devel; restore it when it was removed.
   command -v fakeroot >/dev/null || sudo pacman -S --noconfirm --needed base-devel >&2
-  # makepkg reports real paths, and the cache folder may be a symlink.
-  mkdir -p -- "$CACHE"
-  build_dir=$(realpath -- "$CACHE")/package
-  rm -rf -- "$build_dir"
-  mkdir -- "$build_dir"
+  new_build_dir
+  # makepkg has no size limits, so download and check here. The recipe then
+  # names only this local file, and makepkg verifies the same digest again.
+  archive=$build_dir/${path##*/}
+  tr_msg "안채 $new_version ($new_build) 받는 중 · $((size / 1000000)) MB" "Downloading Anchae $new_version ($new_build) · $((size / 1000000)) MB" >&2
+  printf '\n' >&2
+  fetch "${ORIGIN%/}/$path" "$archive" "$size" 3600 || fail '안채를 받지 못했습니다.' 'Could not download Anchae.'
+  [[ $(wc -c < "$archive") -eq $size && $(sha256_of "$archive") == "$sha" ]] ||
+    fail '받은 파일이 서명된 정보와 다릅니다.' 'The download does not match the signed release.'
+  # Count the real output instead of trusting the size recorded in the archive.
+  # xz may only fail because head stopped reading at the limit.
+  if ! unpacked=$(env -u XZ_DEFAULTS -u XZ_OPT xz -dc -- "$archive" | head -c "$((MAX_UNPACKED + 1))" | wc -c); then
+    (( unpacked > MAX_UNPACKED )) || fail '받은 파일의 압축을 풀지 못했습니다.' 'Could not unpack the download.'
+  fi
+  (( unpacked <= MAX_UNPACKED )) || fail '압축을 푼 크기가 너무 큽니다.' 'The release is too large when unpacked.'
   recipe=${SELF%/*}/../package
   cp -- "$recipe/anchae-bin.install" "$build_dir/"
+  # shellcheck disable=SC2016 # The recipe expands _archive itself.
   sed -e "s/^_version=.*/_version=$new_version/" -e "s/^_build=.*/_build=$new_build/" \
-    -e "s/^sha256sums=.*/sha256sums=('$sha')/" "$recipe/PKGBUILD" > "$build_dir/PKGBUILD"
+    -e "s/^sha256sums=.*/sha256sums=('$sha')/" \
+    -e 's/^source=.*/source=("${_archive}")/' "$recipe/PKGBUILD" > "$build_dir/PKGBUILD"
   # Personal makepkg settings must not move, rename or sign this package.
   local -a make=(env -u ANCHAE_BIN_LOCAL PKGDEST="$build_dir" SRCDEST="$build_dir" BUILDDIR="$build_dir" PKGEXT=.pkg.tar.zst
     makepkg -D "$build_dir" --nosign)
@@ -323,7 +378,7 @@ floating_terminal() {
 package_launch() {
   action=$1
   guard_package
-  local source package='' command op
+  local source package='' local_sha='' command op
   source=$(jq -r '.packageSource // "official"' <<<"$settings")
   [[ $action == uninstall || $source == official || $source == local ]] || fail '패키지 출처가 잘못되었습니다.' 'Invalid package source.'
   if [[ $action != uninstall && $source == local ]]; then local_package; fi
@@ -337,7 +392,7 @@ package_launch() {
   op_token="$(date +%s%N).$$"
   write_operation queued null
   # Pass one Bash command string; the worker passes package paths as argv.
-  printf -v command '%q ' "$SELF" _package "$action" "$source" "$package" "$op_token"
+  printf -v command '%q ' "$SELF" _package "$action" "$source" "$package" "$op_token" "$local_sha"
   # Human messages and package logs use stderr; keep the worker's JSON out of
   # the password terminal. The public command returns its own launch JSON.
   # shellcheck disable=SC2016 # Expand the exit status in the terminal, not in this launcher.
@@ -381,7 +436,7 @@ finish_operation() {
 }
 
 package_run() {
-  action=${1:-}; local source=${2:-} package=${3:-}; op_token=${4:-}
+  action=${1:-}; local source=${2:-} package=${3:-} local_sha=${5:-}; op_token=${4:-}
   [[ $action == install || $action == update || $action == uninstall ]] || fail '잘못된 작업입니다.' 'Invalid package operation.'
   mkdir -p -- "$RUNTIME"
   exec 9>"$RUNTIME/package.lock"
@@ -404,6 +459,7 @@ package_run() {
     install|update)
       if [[ $source == local ]]; then
         [[ $package == /* && -f $package && ! -L $package && ${package##*/} == anchae-bin-*.pkg.tar.zst ]] || fail '로컬 패키지 파일을 확인해 주세요.' 'Invalid local package file.'
+        private_local_package
       elif [[ $source == official ]]; then
         official_package
       else fail '패키지 출처가 잘못되었습니다.' 'Invalid package source.'; fi

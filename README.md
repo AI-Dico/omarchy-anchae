@@ -93,7 +93,8 @@ inline on its entry in `~/.config/omarchy/shell.json`:
 | Setting | Values / default | Meaning |
 | --- | --- | --- |
 | `packageSource` | `official` (default), `local` | Official server or a locally built Arch package |
-| `localPackageDir` | Empty string | Absolute folder path; the newest regular, non-symlink `anchae-bin-*.pkg.tar.zst` by modification time is selected |
+| `localPackageDir` | Empty string | Absolute folder path that holds the `anchae-bin-*.pkg.tar.zst` file |
+| `localPackageSha256` | Empty string | Required with `local`. Only the package with this SHA-256 is installed; print it with `sha256sum FILE` |
 | `checkUpdates` | `true` | For pacman installs, check on service load and every six hours; notify once per new BUILD |
 | `language` | `auto` (default), `ko`, `en` | `auto` uses the message locale; Korean for `ko`, English otherwise |
 
@@ -104,6 +105,7 @@ For example, an entry in `bar.layout.right` can be:
   "id": "io.github.ai-dico.anchae",
   "packageSource": "local",
   "localPackageDir": "/home/you/packages",
+  "localPackageSha256": "<64 hex digits from sha256sum>",
   "checkUpdates": true,
   "language": "auto"
 }
@@ -120,8 +122,10 @@ A managed installation requires both `pacman -Q anchae-bin` and the marker
 `/opt/anchae/.install-kind` containing `pacman`. The browser version comes from
 `/opt/anchae/app-build-version.txt`. Installs and
 upgrades run `makepkg` as your user, which may add missing dependencies with
-pacman, and then `sudo pacman -U --noconfirm --needed`. Local packages use the same
-`pacman -U` step. An installed BUILD is never downgraded by the official source.
+pacman, and then `sudo pacman -U --noconfirm --needed`. The download may not be
+larger than the size in the signed release information (at most 512 MB), and it
+is rejected when it would unpack to more than 2 GB. Local packages use the same
+`pacman -U` step, from a private copy whose SHA-256 matches the settings. An installed BUILD is never downgraded by the official source.
 Removal uses
 `sudo pacman -R --noconfirm anchae-bin`. Package selection happens in the panel;
 successful operations require only the sudo password, with no confirmation keys.

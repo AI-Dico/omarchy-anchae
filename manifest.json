@@ -3,7 +3,7 @@
   "id": "io.github.ai-dico.anchae",
   "name": "Anchae",
   "author": "Dico",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Install, open and manage the Anchae agent browser with signed update notices.",
   "homepage": "https://github.com/AI-Dico/omarchy-anchae",
   "kinds": ["service", "panel", "bar-widget"],
@@ -22,12 +22,14 @@
     "defaults": {
       "packageSource": "official",
       "localPackageDir": "",
+      "localPackageSha256": "",
       "checkUpdates": true,
       "language": "auto"
     },
     "schema": [
       { "key": "packageSource", "type": "enum", "label": "Package source", "options": ["official", "local"], "defaultValue": "official" },
-      { "key": "localPackageDir", "type": "string", "label": "Local package folder", "defaultValue": "", "description": "Newest anchae-bin-*.pkg.tar.zst by modification time; used only with local." },
+      { "key": "localPackageDir", "type": "string", "label": "Local package folder", "defaultValue": "", "description": "Folder with anchae-bin-*.pkg.tar.zst; used only with local." },
+      { "key": "localPackageSha256", "type": "string", "label": "Local package SHA-256", "defaultValue": "", "description": "Only the package with this SHA-256 is installed; used only with local." },
       { "key": "checkUpdates", "type": "boolean", "label": "Check for updates", "defaultValue": true },
       { "key": "language", "type": "enum", "label": "Language", "options": ["auto", "ko", "en"], "defaultValue": "auto" }
     ]

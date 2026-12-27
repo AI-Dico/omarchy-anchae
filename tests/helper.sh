@@ -79,6 +79,8 @@ case $tool in
     [[ ! -f $STATE/build-fail ]] || exit 1
     [[ -f $2/anchae-bin.install ]] || exit 99
     cp -- "$2/PKGBUILD" "$STATE/PKGBUILD"
+    # The helper must have placed the checked archive where makepkg looks for it.
+    [[ -s $2/anchae-$version-$build-linux-x64.tar.xz ]] || exit 99
     touch "$package"
     ;;
   setsid)
@@ -163,12 +165,14 @@ json.dump({"keyId":"0123456789abcdef","sig":f"{r:064x}{s:064x}"},open(sys.argv[2
 PY
 }
 fixture() {
-  local build=${1:-11} schema=${2:-1} expires=${3:-2099-01-01T00:00:00Z}
-  jq -n --argjson build "$build" --argjson schema "$schema" --arg expires "$expires" \
+  local build=${1:-11} schema=${2:-1} expires=${3:-2099-01-01T00:00:00Z} archive
+  archive=$FIXTURES/anchae-1.0.1-$build-linux-x64.tar.xz
+  head -c 200000 /dev/zero | xz > "$archive"
+  jq -n --arg sha "$(sha256sum "$archive" | cut -d' ' -f1)" --argjson size "$(wc -c < "$archive")" --argjson build "$build" --argjson schema "$schema" --arg expires "$expires" \
     '{schema:$schema,issued:"2026-01-01T00:00:00Z",expires:$expires,entries:[
       {product:"anchae",channel:"stable",os:"linux",arch:"x64",variant:"app",version:"1.0.1",build:$build,
-       released:"2026-01-01T00:00:00Z",path:("anchae/stable/linux/x64/app/anchae-1.0.1-\($build)-linux-x64.tar.xz"),size:100,
-       sha256:("a"*64),rolloutPercent:100,withdrawn:false,notes:"Fixture"}]}' > "$FIXTURES/release.json"
+       released:"2026-01-01T00:00:00Z",path:("anchae/stable/linux/x64/app/anchae-1.0.1-\($build)-linux-x64.tar.xz"),size:$size,
+       sha256:$sha,rolloutPercent:100,withdrawn:false,notes:"Fixture"}]}' > "$FIXTURES/release.json"
   sign_fixture
 }
 cache_unchanged() {
@@ -326,6 +330,7 @@ reset; installed
 settings '{"packageSource":"official"}'
 assert_json "$("$HELPER" install)" '.ok and .launched'
 assert_absent '"sudo"|"makepkg"|"curl"' "$STATE/calls"
+archive_sha=$(sha256sum "$FIXTURES/anchae-1.0.1-11-linux-x64.tar.xz" | cut -d' ' -f1)
 ok 'package install launches only the floating terminal'
 worker_output=$(terminal_worker </dev/null)
 [[ -z $worker_output ]]
@@ -335,9 +340,10 @@ assert_json "$("$HELPER" status)" '.operation.state=="done" and .operation.ok an
 assert_absent '"omarchy-launch-floating-terminal-with-presentation"' "$STATE/calls"
 ok 'official install builds and installs the package; success closes without reading a key or presentation'
 rg -qx '_version=1.0.1' "$STATE/PKGBUILD"; rg -qx '_build=11' "$STATE/PKGBUILD"
-rg -qxF "sha256sums=('$(printf 'a%.0s' {1..64})')" "$STATE/PKGBUILD"
-# Only the three release values differ from the bundled recipe.
-[[ $(diff "$HERE/package/PKGBUILD" "$STATE/PKGBUILD" | rg -c '^>') -le 3 ]]
+rg -qxF "sha256sums=('$archive_sha')" "$STATE/PKGBUILD"
+# Only the release values and the local source differ from the bundled recipe.
+rg -qxF 'source=("${_archive}")' "$STATE/PKGBUILD"
+[[ $(diff "$HERE/package/PKGBUILD" "$STATE/PKGBUILD" | rg -c '^>') -le 4 ]]
 [[ ! -e $XDG_CACHE_HOME/anchae-plugin/package ]]
 python3 - "$STATE/calls" <<'PY'
 import json,sys
@@ -368,6 +374,36 @@ jq '.entries[0].path="anchae/stable/elsewhere.tar.xz"' "$SANDBOX/good-release" >
 expect_fail "$HELPER" _package update official ''
 assert_absent '"sudo"|"makepkg"' "$STATE/calls"
 fixture
+release_archive=$FIXTURES/anchae-1.0.1-11-linux-x64.tar.xz
+cp "$release_archive" "$SANDBOX/good-archive"; cp "$FIXTURES/release.json" "$SANDBOX/good-release"
+blocked() {
+  : > "$STATE/calls"
+  expect_fail "$HELPER" _package update official ''
+  assert_absent '"makepkg"|"-U"' "$STATE/calls"
+  [[ ! -e $XDG_CACHE_HOME/anchae-plugin/package ]]
+}
+head -c 5000000 /dev/zero > "$release_archive"; blocked
+ok 'an oversized download is stopped and nothing is built or installed'
+head -c "$(wc -c < "$SANDBOX/good-archive")" /dev/zero > "$release_archive"; blocked
+head -c 10 "$SANDBOX/good-archive" > "$release_archive"; blocked
+cp "$SANDBOX/good-archive" "$release_archive"
+ok 'a changed or truncated download is rejected before makepkg'
+for size in 0 536870913; do
+  jq --argjson size "$size" '.entries[0].size=$size' "$SANDBOX/good-release" > "$FIXTURES/release.json"; sign_fixture; blocked
+  assert_absent '"sudo"' "$STATE/calls"
+done
+cp "$SANDBOX/good-release" "$FIXTURES/release.json"; sign_fixture
+ok 'a signed size of zero or above the plugin limit is refused before the password'
+export ANCHAE_PLUGIN_MAX_UNPACKED=199999; blocked
+export ANCHAE_PLUGIN_MAX_UNPACKED=200000
+assert_json "$("$HELPER" _package update official '')" '.ok'
+unset ANCHAE_PLUGIN_MAX_UNPACKED
+ok 'a release that unpacks beyond the limit is rejected; one exactly at the limit is not'
+assert_json "$(XZ_DEFAULTS=--memlimit-decompress=1MiB "$HELPER" _package update official '')" '.ok'
+head -c 300 /dev/urandom > "$release_archive"
+jq --arg sha "$(sha256sum "$release_archive" | cut -d' ' -f1)" '.entries[0] |= (.size=300 | .sha256=$sha)' "$SANDBOX/good-release" > "$FIXTURES/release.json"; sign_fixture; blocked
+cp "$SANDBOX/good-archive" "$release_archive"; cp "$SANDBOX/good-release" "$FIXTURES/release.json"; sign_fixture
+ok 'an archive that cannot be unpacked never counts as small; personal xz settings are ignored'
 rm -rf -- "$XDG_CACHE_HOME"; mkdir -p "$SANDBOX/real cache"; ln -s "$SANDBOX/real cache" "$XDG_CACHE_HOME"
 assert_json "$(XDG_CACHE_HOME="$XDG_CACHE_HOME/" PKGEXT=.pkg.tar "$HELPER" _package update official '')" '.ok'
 assert_call sudo pacman -U --noconfirm --needed -- "$SANDBOX/real cache/anchae-plugin/package/${official##*/}"
@@ -388,27 +424,61 @@ ok 'the AUR, where the package name is not ours, is not a source'
 
 dir="$SANDBOX/local packages; touch PWNED"
 mkdir -p "$dir"
-touch "$dir/anchae-bin-1-old.pkg.tar.zst" "$dir/anchae-bin-2-new.pkg.tar.zst"
+echo wanted > "$dir/anchae-bin-1-old.pkg.tar.zst"
 touch -d '2001-01-01 UTC' "$dir/anchae-bin-1-old.pkg.tar.zst"
-settings "$(jq -cn --arg dir "$dir" '{packageSource:"local",localPackageDir:$dir}')"
+echo planted > "$dir/anchae-bin-2-new.pkg.tar.zst"
+wanted=$(sha256sum "$dir/anchae-bin-1-old.pkg.tar.zst" | cut -d' ' -f1)
+local_settings() { settings "$(jq -cn --arg dir "$1" --arg sha "$2" '{packageSource:"local",localPackageDir:$dir,localPackageSha256:$sha}')"; }
+for bad in '' abc "$(printf '0%.0s' {1..64})"; do
+  local_settings "$dir" "$bad"; : > "$STATE/calls"
+  expect_fail "$HELPER" install
+  assert_absent '"sudo"|terminal' "$STATE/calls"
+done
+ok 'a local package needs a SHA-256 that matches a file in the folder'
+local_settings "$dir" "${wanted^^}"
 assert_json "$("$HELPER" install)" '.ok and .launched'
 terminal_worker </dev/null >/dev/null
-assert_call sudo pacman -U --noconfirm --needed -- "$dir/anchae-bin-2-new.pkg.tar.zst"
+private=$XDG_CACHE_HOME/anchae-plugin/package
+assert_call sudo pacman -U --noconfirm --needed -- "$private/anchae-bin-1-old.pkg.tar.zst"
+assert_absent 'anchae-bin-2-new' "$STATE/calls"
+[[ ! -e $private ]]
 [[ ! -e $STATE/reads ]]
 [[ ! -e $HERE/PWNED && ! -e $SANDBOX/PWNED ]]
-ok 'newest local file; spaces and semicolon remain one safe argv'
-assert_json "$("$HELPER" _package install local "$dir/anchae-bin-2-new.pkg.tar.zst")" '.ok'
-ok 'local worker validates and passes a regular package file as argv'
-expect_fail "$HELPER" _package install local "$dir/missing.pkg.tar.zst"
+ok 'the local file is chosen by content, not by time, and installed from a private copy'
+assert_json "$("$HELPER" _package install local "$dir/anchae-bin-1-old.pkg.tar.zst" '' "$wanted")" '.ok'
+: > "$STATE/calls"
+expect_fail "$HELPER" _package install local "$dir/anchae-bin-1-old.pkg.tar.zst"
+expect_fail "$HELPER" _package install local "$dir/anchae-bin-2-new.pkg.tar.zst" '' "$wanted"
+ANCHAE_PLUGIN_MAX_ARCHIVE=3 expect_fail "$HELPER" _package install local "$dir/anchae-bin-1-old.pkg.tar.zst" '' "$wanted"
+ANCHAE_PLUGIN_MAX_ARCHIVE=3 expect_fail "$HELPER" install
+assert_absent '"-U"' "$STATE/calls"
+[[ ! -e $private ]]
+ok 'the local worker checks the digest and size again before installing'
+reset; installed
+local_settings "$dir" "$wanted"
+assert_json "$("$HELPER" install)" '.ok and .launched'
+planted=$(sha256sum "$dir/anchae-bin-2-new.pkg.tar.zst" | cut -d' ' -f1)
+cp "$dir/anchae-bin-1-old.pkg.tar.zst" "$SANDBOX/kept"; cp "$dir/anchae-bin-2-new.pkg.tar.zst" "$dir/anchae-bin-1-old.pkg.tar.zst"
+local_settings "$dir" "$planted"
+terminal_worker </dev/null >/dev/null 2>&1 || true
+assert_absent '"-U"' "$STATE/calls"
+cp "$SANDBOX/kept" "$dir/anchae-bin-1-old.pkg.tar.zst"
+ok 'changing the file and the digest after launch does not change what gets installed'
+mkdir -p "$private/mine"; cp "$SANDBOX/kept" "$private/mine/anchae-bin-1-old.pkg.tar.zst"
+expect_fail "$HELPER" _package install local "$private/mine/anchae-bin-1-old.pkg.tar.zst" '' "$wanted"
+[[ -f $private/mine/anchae-bin-1-old.pkg.tar.zst ]]
+rm -r -- "$private"
+ok 'a package inside the plugin cache is refused and kept'
+expect_fail "$HELPER" _package install local "$dir/missing.pkg.tar.zst" '' "$wanted"
 touch "$dir/wrong.pkg.tar.zst"
-expect_fail "$HELPER" _package install local "$dir/wrong.pkg.tar.zst"
+expect_fail "$HELPER" _package install local "$dir/wrong.pkg.tar.zst" '' "$wanted"
 ln -s "$dir/anchae-bin-2-new.pkg.tar.zst" "$dir/anchae-bin-symlink.pkg.tar.zst"
-expect_fail "$HELPER" _package install local "$dir/anchae-bin-symlink.pkg.tar.zst"
+expect_fail "$HELPER" _package install local "$dir/anchae-bin-symlink.pkg.tar.zst" '' "$wanted"
 ok 'missing, wrong-name and symlink local package paths rejected'
 mkdir -p "$SANDBOX/empty"
-settings "$(jq -cn --arg dir "$SANDBOX/empty" '{packageSource:"local",localPackageDir:$dir}')"
+local_settings "$SANDBOX/empty" "$wanted"
 expect_fail "$HELPER" install
-settings '{"packageSource":"local","localPackageDir":"relative"}'
+local_settings relative "$wanted"
 expect_fail "$HELPER" install
 settings '{"packageSource":"other"}'
 expect_fail "$HELPER" install
