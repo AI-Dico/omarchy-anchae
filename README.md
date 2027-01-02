@@ -29,6 +29,23 @@ The download and build are sped up here. The real install took about four minute
 
 Requires Omarchy 4.0.6 or newer on x86_64.
 
+## Connect your agent
+
+In Anchae, open **Settings › External agent connections** and register Claude Code or
+Codex. This is the recommended way: Anchae recognizes your agent and gives it its tabs
+back after a reconnection.
+
+You can also connect from the agent's side with the
+[Anchae plugin](https://github.com/AI-Dico/anchae-plugin), which also supports the
+Antigravity CLI and needs Node.js 18 or newer. In Claude Code:
+
+```
+/plugin marketplace add AI-Dico/anchae-plugin
+/plugin install anchae@anchae
+```
+
+Use one of the two, not both, or your agent can see two Anchae connections.
+
 ## Update
 
 The browser and this plugin update separately.
@@ -233,3 +250,7 @@ contributors, CC BY-SA 4.0. Its palace photo is by Seoul Tourism Archive (서울
 한국어 환경에서는 한국어로 표시됩니다. 설정의 `language`를 `ko` 또는 `en`으로
 지정할 수도 있습니다. 업데이트 확인은 서명된 공개 정보만 받으며 개인 정보를
 전송하지 않습니다.
+
+**AI 연결:** 안채의 설정 › 외부 에이전트 연결에서 Claude Code나 Codex를 등록하는 것을 권합니다.
+AI 쪽에서 설치하려면 [안채 플러그인](https://github.com/AI-Dico/anchae-plugin)을 쓰세요.
+Antigravity CLI도 됩니다. 둘 중 하나만 쓰면 됩니다.
